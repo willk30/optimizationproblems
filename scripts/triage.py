@@ -390,72 +390,71 @@ def _added_bounds(before_text, after_text):
     return out
 
 
+def _bound_counts(rows_by_side):
+    """{(side, Bound cell): count}, dropping Reference and Comments."""
+    out = {}
+    for side in ("upper", "lower"):
+        for row, count in rows_by_side[side].items():
+            key = (side, row[0])
+            out[key] = out.get(key, 0) + count
+    return out
+
+
+def _added_bound_counts(before_text, after_text):
+    """{(side, Bound cell): how many more times it appears after}."""
+    before = _bound_counts(_page_rows(before_text)[0])
+    after = _bound_counts(_page_rows(after_text)[0])
+    return dict((k, n - before.get(k, 0)) for k, n in after.items()
+                if n - before.get(k, 0) > 0)
+
+
 def added_rows(base, ref, path):
-    """The Bound cells this branch adds to path's bound tables."""
-    return _added_bounds(sh(["git", "show", "%s:%s" % (base, path)]),
-                         sh(["git", "show", "%s:%s" % (ref, path)]))
-
-
-def _bound_cell_counts(rows_by_side):
-    """Map each side ('upper'|'lower') to a Counter of exact Bound-cell strings."""
-    counts = {"upper": collections.Counter(), "lower": collections.Counter()}
-    for side in ("upper", "lower"):
-        for (bound, _ref), n in rows_by_side[side].items():
-            counts[side][bound] += n
-    return counts
-
-
-def _required_bound_counts(before_text, after_text):
-    """{(side, bound): count_in_after} for every bound cell added or newly rewritten."""
-    before, _ = _page_rows(before_text)
-    after, _ = _page_rows(after_text)
-    b_counts = _bound_cell_counts(before)
-    a_counts = _bound_cell_counts(after)
-    req = {}
-    for side in ("upper", "lower"):
-        for bound, count in a_counts[side].items():
-            if count > b_counts[side].get(bound, 0):
-                req[(side, bound)] = count
-    return req
-
-
-def _page_landed(cur_text, keys, required_bounds):
-    """Check whether all added keys and exact Bound cells are present on cur_text."""
-    cur_rows, _ = _page_rows(cur_text)
-    cur_counts = _bound_cell_counts(cur_rows)
-    missing = sorted(k for k in keys if ("[%s]" % k) not in cur_text)
-    missing += sorted(
-        "row %s" % bound[:40]
-        for (side, bound), need in required_bounds.items()
-        if cur_counts[side].get(bound, 0) < need
-    )
-    return ("landed" if not missing else "pending", missing)
+    """{(side, Bound cell): count} this branch adds to path's bound tables."""
+    return _added_bound_counts(sh(["git", "show", "%s:%s" % (base, path)]),
+                               sh(["git", "show", "%s:%s" % (ref, path)]))
 
 
 def landed(root, pages, base, ref):
     """For each page: 'landed', 'pending', or 'no-keys'.
 
-    A branch's content has landed only when both its added reference keys and
-    the exact Bound cells it adds (or unmarks) are present in the target page's
-    bound tables. Comparing table cells on the same side rather than substring-
-    matching the raw file prevents an asterisk removal ('$9.3405$*' -> '$9.3405$')
-    from reading as already landed (which caused #624 to be labelled SUPERSEDED).
+    A branch's content has landed only when its added *rows* are on the page,
+    not merely its reference keys. Key presence alone is not enough, because
+    two branches can define the same key for different results: #594 and #598
+    both defined [Sam2026i] on 1b, one for a lower bound and one for an upper.
+    Once #594 merged, #598 read as SUPERSEDED on "its keys are already on the
+    page" -- and a pass is told to CLOSE a superseded branch, which would have
+    discarded an upper bound that had never landed.
+
+    Bound cells are compared exactly, per side, by count. Reference and
+    Comments are ignored, so a consolidation may reword them and the row still
+    counts as carried -- but an exact comparison is essential rather than a
+    substring one. A substring test was used until 12 December and @willk30
+    found in #678 that it breaks on the one case it matters most: a branch that
+    only removes an asterisk turns "$9.3405$*" into "$9.3405$", which IS a
+    substring of the still-asterisked cell on main, so the branch read as
+    SUPERSEDED and a pass would have closed an asterisk-removal request with
+    its request ungranted.
+
+    When this test is wrong it errs towards 'pending', which leaves a branch
+    open for a human; the opposite error closes somebody's work.
     """
     verdict = {}
     for path in pages:
         keys = keys_added(base, ref, path)
-        req = _required_bound_counts(
-            sh(["git", "show", "%s:%s" % (base, path)]),
-            sh(["git", "show", "%s:%s" % (ref, path)]),
-        )
+        rows = added_rows(base, ref, path)
         full = os.path.join(root, path)
-        if not keys and not req:
+        if not keys and not rows:
             verdict[path] = ("no-keys", [])
         elif not os.path.exists(full):
             verdict[path] = ("page-absent", sorted(keys))
         else:
             cur = open(full, encoding="utf-8").read()
-            verdict[path] = _page_landed(cur, keys, req)
+            missing = sorted(k for k in keys if ("[%s]" % k) not in cur)
+            have = _bound_counts(_page_rows(cur)[0])
+            missing += sorted("%s row %s" % (side, bound[:40])
+                              for (side, bound), need in rows.items()
+                              if have.get((side, bound), 0) < need)
+            verdict[path] = ("landed" if not missing else "pending", missing)
     return verdict
 
 

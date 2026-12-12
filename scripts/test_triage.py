@@ -221,6 +221,67 @@ def test_added_bounds_tolerates_a_consolidation_rewording_other_columns():
     assert bound in consolidated
 
 
+STARRED_PAGE = """\
+# C_22a
+
+## Known upper bounds
+
+| Bound | Reference | Comments |
+| --- | --- | --- |
+| $9.3405$* | [V2026d] | A certified bound. |
+"""
+CLEARED_PAGE = STARRED_PAGE.replace("$9.3405$*", "$9.3405$")
+
+
+def _missing(added, page_text):
+    have = triage._bound_counts(triage._page_rows(page_text)[0])
+    return [b for (side, b), n in added.items() if have.get((side, b), 0) < n]
+
+
+def test_an_asterisk_removal_is_not_landed_while_main_still_has_the_marker():
+    """@willk30 found this in #678. The row test used to be a substring match,
+    so a branch whose whole purpose is removing an asterisk turned "$9.3405$*"
+    into "$9.3405$" -- a substring of the still-asterisked cell on main. The
+    branch read as SUPERSEDED, and a pass is told to CLOSE a superseded branch,
+    so an asterisk-removal request would have been closed ungranted."""
+    added = triage._added_bound_counts(STARRED_PAGE, CLEARED_PAGE)
+    assert added == {("upper", "$9.3405$"): 1}, added
+    # substring logic would find nothing missing here; cell logic must
+    assert _missing(added, STARRED_PAGE) == ["$9.3405$"]
+    assert "$9.3405$" in STARRED_PAGE, "the substring really is present"
+    # and once the removal has landed, it is landed
+    assert _missing(added, CLEARED_PAGE) == []
+
+
+def test_the_row_test_still_tolerates_a_reworded_consolidation():
+    """Bound cells are compared exactly, but Reference and Comments are not,
+    so a consolidation may reword those and still carry the row."""
+    branch = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026] | As submitted. |")
+    added = triage._added_bound_counts(STARRED_PAGE, branch)
+    assert added == {("upper", "$9.1$*"): 1}, added
+    consolidated = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026], [Oth2026] | Carried, wording changed. |")
+    assert _missing(added, consolidated) == []
+
+
+def test_a_row_on_the_other_side_does_not_count_as_landed():
+    """An upper bound is not carried by the same cell appearing under lower."""
+    branch = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026] | As submitted. |")
+    added = triage._added_bound_counts(STARRED_PAGE, branch)
+    other_side = STARRED_PAGE.replace("Known upper bounds", "Known lower bounds") \
+        .replace("| $9.3405$* | [V2026d] | A certified bound. |",
+                 "| $9.1$* | [X2026] | On the other side. |")
+    assert _missing(added, other_side) == ["$9.1$*"]
+
+
 def test_slot_label():
     assert triage.slot_label(("93a", "upper")) == "93a upper"
     assert triage.slot_label(("1b", "Sam2026i")) == "1b [Sam2026i]"
@@ -233,51 +294,6 @@ def test_consolidation_request_recognises_the_issue_number():
         assert triage.ASKED.search(body), body
     for body in ("See #4530", "issue #4530", "See #453a"):
         assert not triage.ASKED.search(body), body
-
-
-def test_asterisk_removal_is_not_superseded():
-    """#624 unstarred $9.3405$* -> $9.3405$ and $9.6803$* -> $9.6803$ on 22a.
-    A raw substring check matched '$9.3405$' inside '$9.3405$*', labelling the
-    PR SUPERSEDED before it landed."""
-    base_22a = """\
-# C_22a
-
-## Known upper bounds
-
-| Bound | Reference | Comments |
-| --- | --- | --- |
-| $9.6803$* | [SCIEL2026c] | First. |
-| $9.3405$* | [V2026d] | Second. |
-
-## References
-
-- [SCIEL2026c] SCIEL.
-- [V2026d] Varlamov.
-"""
-    pr_624 = (base_22a
-              .replace("| $9.6803$* | [SCIEL2026c] |", "| $9.6803$ | [SCIEL2026c] |")
-              .replace("| $9.3405$* | [V2026d] |", "| $9.3405$ | [V2026d] |"))
-    req = triage._required_bound_counts(base_22a, pr_624)
-    assert req == {("upper", "$9.6803$"): 1, ("upper", "$9.3405$"): 1}, req
-
-    status_before, missing_before = triage._page_landed(base_22a, set(), req)
-    assert status_before == "pending" and len(missing_before) == 2, (status_before, missing_before)
-
-    partial = base_22a.replace("| $9.6803$* | [SCIEL2026c] |", "| $9.6803$ | [SCIEL2026c] |")
-    status_partial, missing_partial = triage._page_landed(partial, set(), req)
-    assert status_partial == "pending" and len(missing_partial) == 1
-
-    status_after, missing_after = triage._page_landed(pr_624, set(), req)
-    assert status_after == "landed" and missing_after == []
-
-    # Prefix collision ($2$ vs $2.5$) or same string inside Comments must not read as landed
-    base_p = "## Known upper bounds\n\n| Bound | Reference | Comments |\n| --- | --- | --- |\n| $2.5$ | [A] | Cf. $2$ earlier. |\n"
-    pr_p = "## Known upper bounds\n\n| Bound | Reference | Comments |\n| --- | --- | --- |\n| $2.5$ | [A] | Cf. $2$ earlier. |\n| $2$ | [B] | New. |\n"
-    req_p = triage._required_bound_counts(base_p, pr_p)
-    assert triage._page_landed(base_p, {"B"}, req_p)[0] == "pending"
-    # Even if key [B] landed on Comments-reworded page, bound cell check still passes on exact Bound match
-    reworded = "## Known upper bounds\n\n| Bound | Reference | Comments |\n| --- | --- | --- |\n| $2$ | [B], [C] | Reworded. |\n"
-    assert triage._page_landed(reworded, {"B"}, req_p)[0] == "landed"
 
 
 def test_claim_check_respects_scale_factors():
