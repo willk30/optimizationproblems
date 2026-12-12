@@ -370,10 +370,28 @@ def _added_bounds(before_text, after_text):
     return out
 
 
+def _bound_counts(rows_by_side):
+    """{(side, Bound cell): count}, dropping Reference and Comments."""
+    out = {}
+    for side in ("upper", "lower"):
+        for row, count in rows_by_side[side].items():
+            key = (side, row[0])
+            out[key] = out.get(key, 0) + count
+    return out
+
+
+def _added_bound_counts(before_text, after_text):
+    """{(side, Bound cell): how many more times it appears after}."""
+    before = _bound_counts(_page_rows(before_text)[0])
+    after = _bound_counts(_page_rows(after_text)[0])
+    return dict((k, n - before.get(k, 0)) for k, n in after.items()
+                if n - before.get(k, 0) > 0)
+
+
 def added_rows(base, ref, path):
-    """The Bound cells this branch adds to path's bound tables."""
-    return _added_bounds(sh(["git", "show", "%s:%s" % (base, path)]),
-                         sh(["git", "show", "%s:%s" % (ref, path)]))
+    """{(side, Bound cell): count} this branch adds to path's bound tables."""
+    return _added_bound_counts(sh(["git", "show", "%s:%s" % (base, path)]),
+                               sh(["git", "show", "%s:%s" % (ref, path)]))
 
 
 def landed(root, pages, base, ref):
@@ -387,9 +405,17 @@ def landed(root, pages, base, ref):
     page" -- and a pass is told to CLOSE a superseded branch, which would have
     discarded an upper bound that had never landed.
 
-    The row test is a substring match on the Bound cell, as the key test is on
-    the key, so it survives a consolidation rewording the Reference or Comments
-    columns. When it is wrong it errs towards 'pending', which leaves a branch
+    Bound cells are compared exactly, per side, by count. Reference and
+    Comments are ignored, so a consolidation may reword them and the row still
+    counts as carried -- but an exact comparison is essential rather than a
+    substring one. A substring test was used until 12 December and @willk30
+    found in #678 that it breaks on the one case it matters most: a branch that
+    only removes an asterisk turns "$9.3405$*" into "$9.3405$", which IS a
+    substring of the still-asterisked cell on main, so the branch read as
+    SUPERSEDED and a pass would have closed an asterisk-removal request with
+    its request ungranted.
+
+    When this test is wrong it errs towards 'pending', which leaves a branch
     open for a human; the opposite error closes somebody's work.
     """
     verdict = {}
@@ -404,7 +430,10 @@ def landed(root, pages, base, ref):
         else:
             cur = open(full, encoding="utf-8").read()
             missing = sorted(k for k in keys if ("[%s]" % k) not in cur)
-            missing += sorted("row %s" % r[:40] for r in rows if r not in cur)
+            have = _bound_counts(_page_rows(cur)[0])
+            missing += sorted("%s row %s" % (side, bound[:40])
+                              for (side, bound), need in rows.items()
+                              if have.get((side, bound), 0) < need)
             verdict[path] = ("landed" if not missing else "pending", missing)
     return verdict
 

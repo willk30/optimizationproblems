@@ -221,6 +221,67 @@ def test_added_bounds_tolerates_a_consolidation_rewording_other_columns():
     assert bound in consolidated
 
 
+STARRED_PAGE = """\
+# C_22a
+
+## Known upper bounds
+
+| Bound | Reference | Comments |
+| --- | --- | --- |
+| $9.3405$* | [V2026d] | A certified bound. |
+"""
+CLEARED_PAGE = STARRED_PAGE.replace("$9.3405$*", "$9.3405$")
+
+
+def _missing(added, page_text):
+    have = triage._bound_counts(triage._page_rows(page_text)[0])
+    return [b for (side, b), n in added.items() if have.get((side, b), 0) < n]
+
+
+def test_an_asterisk_removal_is_not_landed_while_main_still_has_the_marker():
+    """@willk30 found this in #678. The row test used to be a substring match,
+    so a branch whose whole purpose is removing an asterisk turned "$9.3405$*"
+    into "$9.3405$" -- a substring of the still-asterisked cell on main. The
+    branch read as SUPERSEDED, and a pass is told to CLOSE a superseded branch,
+    so an asterisk-removal request would have been closed ungranted."""
+    added = triage._added_bound_counts(STARRED_PAGE, CLEARED_PAGE)
+    assert added == {("upper", "$9.3405$"): 1}, added
+    # substring logic would find nothing missing here; cell logic must
+    assert _missing(added, STARRED_PAGE) == ["$9.3405$"]
+    assert "$9.3405$" in STARRED_PAGE, "the substring really is present"
+    # and once the removal has landed, it is landed
+    assert _missing(added, CLEARED_PAGE) == []
+
+
+def test_the_row_test_still_tolerates_a_reworded_consolidation():
+    """Bound cells are compared exactly, but Reference and Comments are not,
+    so a consolidation may reword those and still carry the row."""
+    branch = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026] | As submitted. |")
+    added = triage._added_bound_counts(STARRED_PAGE, branch)
+    assert added == {("upper", "$9.1$*"): 1}, added
+    consolidated = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026], [Oth2026] | Carried, wording changed. |")
+    assert _missing(added, consolidated) == []
+
+
+def test_a_row_on_the_other_side_does_not_count_as_landed():
+    """An upper bound is not carried by the same cell appearing under lower."""
+    branch = STARRED_PAGE.replace(
+        "| $9.3405$* | [V2026d] | A certified bound. |",
+        "| $9.3405$* | [V2026d] | A certified bound. |" + "\n"
+        "| $9.1$* | [X2026] | As submitted. |")
+    added = triage._added_bound_counts(STARRED_PAGE, branch)
+    other_side = STARRED_PAGE.replace("Known upper bounds", "Known lower bounds") \
+        .replace("| $9.3405$* | [V2026d] | A certified bound. |",
+                 "| $9.1$* | [X2026] | On the other side. |")
+    assert _missing(added, other_side) == ["$9.1$*"]
+
+
 def test_slot_label():
     assert triage.slot_label(("93a", "upper")) == "93a upper"
     assert triage.slot_label(("1b", "Sam2026i")) == "1b [Sam2026i]"
